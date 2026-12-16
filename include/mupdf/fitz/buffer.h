@@ -39,7 +39,7 @@
 */
 typedef struct fz_buffer
 {
-	int refs;
+	FZ_ATOMIC(int refs);
 	unsigned char *data;
 	size_t cap, len;
 	int unused_bits;
@@ -119,6 +119,11 @@ fz_buffer *fz_clone_buffer(fz_context *ctx, fz_buffer *buf);
 	Create a new buffer with data decoded from a base64 input string.
 */
 fz_buffer *fz_new_buffer_from_base64(fz_context *ctx, const char *data, size_t size);
+
+/**
+	Create a new buffer with data decoded from a percent-encoded URI component string.
+*/
+fz_buffer *fz_new_buffer_from_uri_component(fz_context *ctx, const char *s, size_t size);
 
 /**
 	Ensure that a buffer has a given capacity,

@@ -58,7 +58,7 @@ enum
 	ENDIAN_BIG,
 };
 
-struct info
+struct pnminfo
 {
 	int subimages;
 	fz_colorspace *cs;
@@ -69,6 +69,7 @@ struct info
 	int endian;
 	int bitmap;
 	float scale;
+	int crlf;
 };
 
 static inline int iswhiteeol(int a)
@@ -92,13 +93,15 @@ static inline int iswhite(int a)
 static const unsigned char *
 pnm_read_signature(fz_context *ctx, const unsigned char *p, const unsigned char *e, char *signature)
 {
-	if (e - p < 2)
+	if (e - p < 3)
 		fz_throw(ctx, FZ_ERROR_FORMAT, "cannot parse magic number in pnm image");
 	if (p[0] != 'P' || ((p[1] < '1' || p[1] > '7') && p[1] != 'F' && p[1] != 'f'))
 		fz_throw(ctx, FZ_ERROR_FORMAT, "expected signature in pnm image");
 
 	signature[0] = *p++;
 	signature[1] = *p++;
+	if (*p >= '0' && *p <= '9')
+		signature[2] = *p++;
 	return p;
 }
 
@@ -127,6 +130,24 @@ pnm_read_eol(fz_context *ctx, const unsigned char *p, const unsigned char *e, in
 		p++;
 	if (p < e && *p == '\n')
 		p++;
+
+	return p;
+}
+
+static const unsigned char *
+pnm_read_first_eol(fz_context *ctx, const unsigned char *p, const unsigned char *e, int *crlf)
+{
+	if (e - p < 1)
+		fz_throw(ctx, FZ_ERROR_FORMAT, "cannot parse end of line in pnm image");
+	if (*p != '\r' && *p != '\n')
+		fz_throw(ctx, FZ_ERROR_FORMAT, "expected end of line in pnm image");
+	p++;
+	*crlf = 0;
+	if (e - p > 0 && *p == '\n')
+	{
+		*crlf = 1;
+		p++;
+	}
 
 	return p;
 }
@@ -343,7 +364,7 @@ map_color(fz_context *ctx, int color, int inmax, int outmax)
 }
 
 static fz_pixmap *
-pnm_ascii_read_image(fz_context *ctx, struct info *pnm, const unsigned char *p, const unsigned char *e, int onlymeta, int bitmap, const unsigned char **out)
+pnm_ascii_read_image(fz_context *ctx, struct pnminfo *pnm, const unsigned char *p, const unsigned char *e, int onlymeta, int bitmap, const unsigned char **out)
 {
 	fz_pixmap *img = NULL;
 
@@ -474,7 +495,7 @@ pnm_ascii_read_image(fz_context *ctx, struct info *pnm, const unsigned char *p, 
 }
 
 static fz_pixmap *
-pnm_binary_read_image(fz_context *ctx, struct info *pnm, const unsigned char *p, const unsigned char *e, int onlymeta, int bitmap, const unsigned char **out)
+pnm_binary_read_image(fz_context *ctx, struct pnminfo *pnm, const unsigned char *p, const unsigned char *e, int onlymeta, int bitmap, const unsigned char **out)
 {
 	fz_pixmap *img = NULL;
 	size_t span;
@@ -608,7 +629,7 @@ pnm_binary_read_image(fz_context *ctx, struct info *pnm, const unsigned char *p,
 }
 
 static const unsigned char *
-pam_binary_read_header(fz_context *ctx, struct info *pnm, const unsigned char *p, const unsigned char *e)
+pam_binary_read_header(fz_context *ctx, struct pnminfo *pnm, const unsigned char *p, const unsigned char *e)
 {
 	int token = TOKEN_UNKNOWN;
 	const unsigned char *eol;
@@ -623,7 +644,7 @@ pam_binary_read_header(fz_context *ctx, struct info *pnm, const unsigned char *p
 
 	while (p < e && token != TOKEN_ENDHDR)
 	{
-		eol = pnm_read_until_eol(ctx, p, e, 0);
+		eol = pnm_read_until_eol(ctx, p, e, pnm->crlf);
 
 		p = pnm_read_whites(ctx, p, eol, 0);
 
@@ -652,21 +673,26 @@ pam_binary_read_header(fz_context *ctx, struct info *pnm, const unsigned char *p
 		}
 
 		if (p < eol && *p == '#')
-			p = pnm_read_comment(ctx, p, eol, 0);
+			p = pnm_read_comment(ctx, p, eol, pnm->crlf);
 
-		p = pnm_read_eol(ctx, p, e, 0);
+		p = pnm_read_eol(ctx, p, e, pnm->crlf);
 	}
 
 	return p;
 }
 
 static fz_pixmap *
-pam_binary_read_image(fz_context *ctx, struct info *pnm, const unsigned char *p, const unsigned char *e, int onlymeta, const unsigned char **out)
+pam_binary_read_image(fz_context *ctx, struct pnminfo *pnm, const unsigned char *p, const unsigned char *e, int onlymeta, const unsigned char **out)
 {
 	fz_pixmap *img = NULL;
 	int bitmap = 0;
 	int minval = 1;
 	int maxval = 65535;
+	int packed = 0;
+	int w, h, n;
+	size_t size, bitsize;
+	int x, y, k;
+	unsigned char *dp;
 
 	fz_var(img);
 
@@ -675,8 +701,8 @@ pam_binary_read_image(fz_context *ctx, struct info *pnm, const unsigned char *p,
 	if (pnm->tupletype == PAM_UNKNOWN)
 		switch (pnm->depth)
 		{
-		case 1: pnm->tupletype = pnm->bitmap ? PAM_BW : PAM_GRAY; break;
-		case 2: pnm->tupletype = pnm->bitmap ? PAM_BWA : PAM_GRAYA; break;
+		case 1: pnm->tupletype = PAM_GRAY; break;
+		case 2: pnm->tupletype = PAM_GRAYA; break;
 		case 3: pnm->tupletype = PAM_RGB; break;
 		case 4: pnm->tupletype = PAM_CMYK; break;
 		case 5: pnm->tupletype = PAM_CMYKA; break;
@@ -684,13 +710,13 @@ pam_binary_read_image(fz_context *ctx, struct info *pnm, const unsigned char *p,
 			fz_throw(ctx, FZ_ERROR_FORMAT, "cannot guess tuple type based on depth in pnm image");
 		}
 
-	if (pnm->tupletype == PAM_BW && !pnm->bitmap)
+	if (pnm->tupletype == PAM_BW && pnm->maxval > 1)
 		pnm->tupletype = PAM_GRAY;
-	else if (pnm->tupletype == PAM_GRAY && pnm->bitmap)
+	else if (pnm->tupletype == PAM_GRAY && pnm->maxval == 1)
 		pnm->tupletype = PAM_BW;
-	else if (pnm->tupletype == PAM_BWA && !pnm->bitmap)
+	else if (pnm->tupletype == PAM_BWA && pnm->maxval > 1)
 		pnm->tupletype = PAM_GRAYA;
-	else if (pnm->tupletype == PAM_GRAYA && pnm->bitmap)
+	else if (pnm->tupletype == PAM_GRAYA && pnm->maxval == 1)
 		pnm->tupletype = PAM_BWA;
 
 	switch (pnm->tupletype)
@@ -738,137 +764,114 @@ pam_binary_read_image(fz_context *ctx, struct info *pnm, const unsigned char *p,
 	if ((unsigned int)pnm->height > UINT_MAX / pnm->width / (fz_colorspace_n(ctx, pnm->cs) + pnm->alpha))
 		fz_throw(ctx, FZ_ERROR_LIMIT, "image too large");
 
-	if (onlymeta)
+	w = pnm->width;
+	h = pnm->height;
+	n = fz_colorspace_n(ctx, pnm->cs) + pnm->alpha;
+
+	packed = 0;
+	if (fz_ckd_mul_size(&bitsize, w, n) ||
+		fz_ckd_add_size(&bitsize, bitsize, 7) ||
+		fz_ckd_mul_size(&bitsize, bitsize>>3, h))
+		fz_throw(ctx, FZ_ERROR_LIMIT, "PNM bitmap size too large");
+
+	/* Some encoders incorrectly pack bits into bytes. Watch for this here. */
+	if (pnm->tupletype == PAM_BW && pnm->maxval == 1)
 	{
-		int packed;
-		int w, h, n;
-		size_t size;
-
-		w = pnm->width;
-		h = pnm->height;
-		n = fz_colorspace_n(ctx, pnm->cs) + pnm->alpha;
-
-		/* some encoders incorrectly pack bits into bytes and invert the image */
-		packed = 0;
-		size = (size_t)w * h * n;
-		if (pnm->bitmap)
-		{
-			const unsigned char *e_packed = p + size / 8;
-			if (e_packed < e - 1 && e_packed[0] == 'P' && e_packed[1] >= '0' && e_packed[1] <= '7')
-				e = e_packed;
-			if (e < p || (size_t)(e - p) < size)
-				packed = 1;
-		}
-		if (packed && (e < p || (size_t)(e - p) < size / 8))
-			fz_throw(ctx, FZ_ERROR_FORMAT, "truncated packed image");
-		if (!packed && (e < p || (size_t)(e - p) < size * (pnm->maxval < 256 ? 1 : 2)))
-			fz_throw(ctx, FZ_ERROR_FORMAT, "truncated image");
-
-		if (pnm->maxval == 255)
-			p += size;
-		else if (bitmap && packed)
-			p += ((n * w + 7) / 8) * h;
-		else if (bitmap)
-			p += size;
-		else if (pnm->maxval < 256)
-			p += size;
-		else
-			p += 2 * size;
+		const unsigned char *e_packed = p + bitsize;
+		if (e_packed == e)
+			packed = 1;
+		else if (e_packed < e - 1 && e_packed[0] == 'P' && e_packed[1] >= '0' && e_packed[1] <= '7')
+			packed = 1, e = e_packed;
+	}
+	if (packed)
+	{
+		size = bitsize;
 	}
 	else
 	{
-		unsigned char *dp;
-		int x, y, k, packed;
-		int w, h, n;
-		size_t size;
-
-		img = fz_new_pixmap(ctx, pnm->cs, pnm->width, pnm->height, NULL, pnm->alpha);
-		fz_try(ctx)
-		{
-			dp = img->samples;
-
-			w = img->w;
-			h = img->h;
-			n = img->n;
-
-			/* some encoders incorrectly pack bits into bytes and invert the image */
-			size = (size_t)w * h * n;
-			packed = 0;
-			if (pnm->bitmap)
-			{
-				const unsigned char *e_packed = p + size / 8;
-				if (e_packed < e - 1 && e_packed[0] == 'P' && e_packed[1] >= '0' && e_packed[1] <= '7')
-					e = e_packed;
-				if (e < p || (size_t)(e - p) < size)
-					packed = 1;
-			}
-			if (packed && (e < p || (size_t)(e - p) < size / 8))
-				fz_throw(ctx, FZ_ERROR_FORMAT, "truncated packed image");
-			if (!packed && (e < p || (size_t)(e - p) < size * (pnm->maxval < 256 ? 1 : 2)))
-				fz_throw(ctx, FZ_ERROR_FORMAT, "truncated image");
-
-			if (pnm->maxval == 255)
-				memcpy(dp, p, size);
-			else if (bitmap && packed)
-			{
-				for (y = 0; y < h; y++)
-				{
-					for (x = 0; x < w; x++)
-					{
-						for (k = 0; k < n; k++)
-						{
-							*dp++ = (*p & (1 << (7 - (x & 0x7)))) ? 0x00 : 0xff;
-							if ((x & 0x7) == 7)
-								p++;
-						}
-					}
-					if (w & 0x7)
-						p++;
-				}
-			}
-			else if (bitmap)
-			{
-				for (y = 0; y < h; y++)
-					for (x = 0; x < w; x++)
-						for (k = 0; k < n; k++)
-							*dp++ = *p++ ? 0xff : 0x00;
-			}
-			else if (pnm->maxval < 256)
-			{
-				for (y = 0; y < h; y++)
-					for (x = 0; x < w; x++)
-						for (k = 0; k < n; k++)
-							*dp++ = map_color(ctx, *p++, pnm->maxval, 255);
-			}
-			else
-			{
-				for (y = 0; y < h; y++)
-					for (x = 0; x < w; x++)
-						for (k = 0; k < n; k++)
-						{
-							*dp++ = map_color(ctx, (p[0] << 8) | p[1], pnm->maxval, 255);
-							p += 2;
-						}
-			}
-
-			if (pnm->alpha)
-				fz_premultiply_pixmap(ctx, img);
-		}
-		fz_catch(ctx)
-		{
-			fz_drop_pixmap(ctx, img);
-			fz_rethrow(ctx);
-		}
+		if (fz_ckd_mul_size(&size, w, n) ||
+			fz_ckd_mul_size(&size, size, h))
+			fz_throw(ctx, FZ_ERROR_LIMIT, "PNM size too large");
+		if (pnm->maxval >= 256 &&
+			fz_ckd_mul_size(&size, size, 2))
+			fz_throw(ctx, FZ_ERROR_LIMIT, "PNM size too large");
+		if (e < p || (size_t)(e - p) < size)
+			fz_throw(ctx, FZ_ERROR_FORMAT, "truncated image");
 	}
 
 	if (out)
-		*out = p;
+		*out = p + size;
+
+	if (onlymeta)
+		return NULL;
+
+	img = fz_new_pixmap(ctx, pnm->cs, pnm->width, pnm->height, NULL, pnm->alpha);
+	fz_try(ctx)
+	{
+		dp = img->samples;
+
+		w = img->w;
+		h = img->h;
+		n = img->n;
+
+		if (pnm->maxval == 255)
+			memcpy(dp, p, size);
+		else if (bitmap && packed)
+		{
+			for (y = 0; y < h; y++)
+			{
+				for (x = 0; x < w; x++)
+				{
+					for (k = 0; k < n; k++)
+					{
+						*dp++ = (*p & (1 << (7 - (x & 0x7)))) ? 0x00 : 0xff;
+						if ((x & 0x7) == 7)
+							p++;
+					}
+				}
+				if (w & 0x7)
+					p++;
+			}
+		}
+		else if (bitmap)
+		{
+			for (y = 0; y < h; y++)
+				for (x = 0; x < w; x++)
+					for (k = 0; k < n; k++)
+						*dp++ = *p++ ? 0xff : 0x00;
+		}
+		else if (pnm->maxval < 256)
+		{
+			for (y = 0; y < h; y++)
+				for (x = 0; x < w; x++)
+					for (k = 0; k < n; k++)
+						*dp++ = map_color(ctx, *p++, pnm->maxval, 255);
+		}
+		else
+		{
+			for (y = 0; y < h; y++)
+				for (x = 0; x < w; x++)
+					for (k = 0; k < n; k++)
+					{
+						*dp++ = map_color(ctx, (p[0] << 8) | p[1], pnm->maxval, 255);
+						p += 2;
+					}
+		}
+
+		if (pnm->alpha)
+			fz_premultiply_pixmap(ctx, img);
+	}
+	fz_catch(ctx)
+	{
+		fz_drop_pixmap(ctx, img);
+		fz_rethrow(ctx);
+	}
 
 	return img;
 }
 
 static const unsigned char *
-pfm_binary_read_header(fz_context *ctx, struct info *pnm, const unsigned char *p, const unsigned char *e)
+pfm_binary_read_header(fz_context *ctx, struct pnminfo *pnm, const unsigned char *p, const unsigned char *e)
 {
 	pnm->width = 0;
 	p = pnm_read_int(ctx, p, e, &pnm->width);
@@ -894,11 +897,11 @@ pfm_binary_read_header(fz_context *ctx, struct info *pnm, const unsigned char *p
 }
 
 static fz_pixmap *
-pfm_binary_read_image(fz_context *ctx, struct info *pnm, const unsigned char *p, const unsigned char *e, int onlymeta, int rgb, const unsigned char **out)
+pfm_binary_read_image(fz_context *ctx, struct pnminfo *pnm, const unsigned char *p, const unsigned char *e, int onlymeta, int rgb, int alpha, const unsigned char **out)
 {
 	fz_pixmap *pix = NULL;
 	int w, h, n;
-	size_t size;
+	size_t size, stride;
 
 	fz_var(pix);
 
@@ -912,9 +915,9 @@ pfm_binary_read_image(fz_context *ctx, struct info *pnm, const unsigned char *p,
 
 	w = pnm->width;
 	h = pnm->height;
-	n = fz_colorspace_n(ctx, pnm->cs);
+	n = fz_colorspace_n(ctx, pnm->cs) + alpha;
 
-	if (fz_ckd_mul_size(&size, w, h) || fz_ckd_mul_size(&size, size, n) || fz_ckd_mul_size(&size, size, sizeof (float)))
+	if (fz_ckd_mul_size(&stride, w, n) || fz_ckd_mul_size(&size, stride, h) || fz_ckd_mul_size(&size, size, sizeof (float)))
 		fz_throw(ctx, FZ_ERROR_LIMIT, "image too large");
 
 	if (e < p || (size_t)(e - p) < size)
@@ -930,10 +933,13 @@ pfm_binary_read_image(fz_context *ctx, struct info *pnm, const unsigned char *p,
 		float *sample;
 		int x, y, k;
 
-		sample = samples = fz_malloc(ctx, size);
+		samples = fz_malloc(ctx, size);
+		/* This cannot overflow as the check was done above. */
+		sample = samples + stride * (size_t)(h-1);
 		fz_try(ctx)
 		{
 			for (y = 0; y < h; y++)
+			{
 				for (x = 0; x < w; x++)
 					for (k = 0; k < n; k++)
 					{
@@ -945,8 +951,11 @@ pfm_binary_read_image(fz_context *ctx, struct info *pnm, const unsigned char *p,
 						*sample++ = f / pnm->scale;
 						p += sizeof(float);
 					}
+				sample -= stride;
+				sample -= stride;
+			}
 
-			pix = fz_new_pixmap_from_float_data(ctx, pnm->cs, w, h, samples);
+			pix = fz_new_pixmap_from_float_data(ctx, pnm->cs, alpha, w, h, samples);
 		}
 		fz_always(ctx)
 			fz_free(ctx, samples);
@@ -961,10 +970,10 @@ pfm_binary_read_image(fz_context *ctx, struct info *pnm, const unsigned char *p,
 }
 
 static fz_pixmap *
-pnm_read_image(fz_context *ctx, struct info *pnm, const unsigned char *p, size_t total, int onlymeta, int subimage)
+pnm_read_image(fz_context *ctx, struct pnminfo *pnm, const unsigned char *p, size_t total, int onlymeta, int subimage)
 {
 	const unsigned char *e = p + total;
-	char signature[3] = { 0 };
+	char signature[4] = { 0 };
 	fz_pixmap *pix = NULL;
 
 	while (p < e && ((!onlymeta && subimage >= 0) || onlymeta))
@@ -973,7 +982,8 @@ pnm_read_image(fz_context *ctx, struct info *pnm, const unsigned char *p, size_t
 
 		p = pnm_read_whites_and_eols(ctx, p, e, 0);
 		p = pnm_read_signature(ctx, p, e, signature);
-		p = pnm_read_whites_and_eols(ctx, p, e, 1);
+		p = pnm_read_whites(ctx, p, e, 0);
+		p = pnm_read_first_eol(ctx, p, e, &pnm->crlf);
 
 		if (!strcmp(signature, "P1"))
 		{
@@ -1008,9 +1018,11 @@ pnm_read_image(fz_context *ctx, struct info *pnm, const unsigned char *p, size_t
 		else if (!strcmp(signature, "P7"))
 			pix = pam_binary_read_image(ctx, pnm, p, e, subonlymeta, &p);
 		else if (!strcmp(signature, "Pf"))
-			pix = pfm_binary_read_image(ctx, pnm, p, e, subonlymeta, 0, &p);
+			pix = pfm_binary_read_image(ctx, pnm, p, e, subonlymeta, 0, 0, &p);
+		else if (!strcmp(signature, "PF4"))
+			pix = pfm_binary_read_image(ctx, pnm, p, e, subonlymeta, 1, 1, &p);
 		else if (!strcmp(signature, "PF"))
-			pix = pfm_binary_read_image(ctx, pnm, p, e, subonlymeta, 1, &p);
+			pix = pfm_binary_read_image(ctx, pnm, p, e, subonlymeta, 1, 0, &p);
 		else
 			fz_throw(ctx, FZ_ERROR_FORMAT, "unsupported portable anymap signature (0x%02x, 0x%02x)", signature[0], signature[1]);
 
@@ -1031,14 +1043,14 @@ pnm_read_image(fz_context *ctx, struct info *pnm, const unsigned char *p, size_t
 fz_pixmap *
 fz_load_pnm(fz_context *ctx, const unsigned char *p, size_t total)
 {
-	struct info pnm = { 0 };
+	struct pnminfo pnm = { 0 };
 	return pnm_read_image(ctx, &pnm, p, total, 0, 0);
 }
 
 void
 fz_load_pnm_info(fz_context *ctx, const unsigned char *p, size_t total, int *wp, int *hp, int *xresp, int *yresp, fz_colorspace **cspacep)
 {
-	struct info pnm = { 0 };
+	struct pnminfo pnm = { 0 };
 	(void) pnm_read_image(ctx, &pnm, p, total, 1, 0);
 	*cspacep = fz_keep_colorspace(ctx, pnm.cs); /* pnm.cs is a borrowed device colorspace */
 	*wp = pnm.width;
@@ -1050,14 +1062,14 @@ fz_load_pnm_info(fz_context *ctx, const unsigned char *p, size_t total, int *wp,
 fz_pixmap *
 fz_load_pnm_subimage(fz_context *ctx, const unsigned char *p, size_t total, int subimage)
 {
-	struct info pnm = { 0 };
+	struct pnminfo pnm = { 0 };
 	return pnm_read_image(ctx, &pnm, p, total, 0, subimage);
 }
 
 int
 fz_load_pnm_subimage_count(fz_context *ctx, const unsigned char *p, size_t total)
 {
-	struct info pnm = { 0 };
+	struct pnminfo pnm = { 0 };
 	(void) pnm_read_image(ctx, &pnm, p, total, 1, -1);
 	return pnm.subimages;
 }

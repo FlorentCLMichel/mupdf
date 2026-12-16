@@ -1379,7 +1379,7 @@ do_extract_within_actualtext(fz_context *ctx, fz_stext_device *dev, fz_text_span
 		}
 		dev->last.clipped = 0;
 
-		if ((size_t)i < z)
+		if ((size_t)(i - start) < z)
 			actualtext += fz_chartorune(&rune, actualtext);
 
 		/* Calculate new pen location and delta */
@@ -1433,7 +1433,7 @@ do_extract_within_actualtext(fz_context *ctx, fz_stext_device *dev, fz_text_span
 
 	/* We found a matching postfix. It seems likely that this is going to be the only
 	 * text object we get, so send any remaining actualtext now. */
-	flush_actualtext(ctx, dev, actualtext, i, i + (int)strlen(actualtext) - (span->len - end));
+	flush_actualtext(ctx, dev, actualtext, i, i + (int)fz_utflen(actualtext) - (span->len - end));
 
 	/* Send the postfix */
 	if (end != span->len)

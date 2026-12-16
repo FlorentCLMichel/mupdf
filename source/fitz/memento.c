@@ -69,6 +69,9 @@ int atexit(void (*)(void));
 #include <stdint.h>
 #include <limits.h>
 #include <unistd.h>
+#else
+/* Disable 'conditional expression is constant' noise in MSVC. */
+#pragma warning(disable:4127)
 #endif
 
 #include <errno.h>
@@ -230,6 +233,15 @@ windows_fprintf(FILE *file, const char *fmt, ...)
 #define MEMENTO_HAS_FORK
 #elif defined(__APPLE__) && defined(__MACH__)
 #define MEMENTO_HAS_FORK
+#endif
+
+#ifdef __APPLE__
+#if __APPLE__
+#include "TargetConditionals.h"
+#if TARGET_OS_IPHONE
+#define MEMENTO_LACKS_SYSTEM
+#endif
+#endif
 #endif
 
 #if defined(_DLL) && defined(_MSC_VER)
@@ -934,7 +946,7 @@ static int Memento_getStacktrace(void **stack, int *skip)
 
 static void Memento_showStacktrace(void **stack, int numberOfFrames)
 {
-    MY_IMAGEHLP_LINE line;
+    MY_IMAGEHLP_LINE line = { 0 };
     int i, j;
     char symbol_buffer[sizeof(MY_SYMBOL_INFO) + 1024 + 1];
     MY_SYMBOL_INFO *symbol = (MY_SYMBOL_INFO *)symbol_buffer;
@@ -1741,7 +1753,7 @@ static int Memento_appBlocks(Memento_Blocks *blks,
 
 static Memento_BlkHeader *
 find_enclosing_block(Memento_Blocks *blks,
-                     void *addr,
+                     const volatile void *addr,
                      int *flags)
 {
     Memento_BlkHeader *blk;
@@ -1754,7 +1766,7 @@ find_enclosing_block(Memento_Blocks *blks,
         char *blkstart;
         char *blkend;
         VALGRIND_MAKE_MEM_DEFINED(blk, sizeof(Memento_BlkHeader));
-        if (addr < (void *)oblk) {
+        if (addr < (const volatile void *)oblk) {
             blk = blk->left;
             VALGRIND_MAKE_MEM_UNDEFINED(oblk, sizeof(Memento_BlkHeader));
             continue;
@@ -1767,9 +1779,9 @@ find_enclosing_block(Memento_Blocks *blks,
             continue;
         }
         if (flags) {
-            if (((void *)blkstart <= addr) && (addr < (void *)blkend))
+            if (((const volatile void *)blkstart <= addr) && (addr < (const volatile void *)blkend))
                 *flags = 1;
-            else if (((void *)blk <= addr) && (addr < (void *)blkstart))
+            else if (((const volatile void *)blk <= addr) && (addr < (const volatile void *)blkstart))
                 *flags = 2;
             else
                 *flags = 3;
@@ -2184,7 +2196,7 @@ void Memento_listPhasedBlocks(void)
     phased_t phase;
     int num = 0;
     MEMENTO_LOCK();
-    phase.phase = Memento_Flag_LastPhase;
+    phase.phase = (unsigned int)Memento_Flag_LastPhase;
     while ((phase.phase>>1) & Memento_Flag_PhaseMask)
         num++, phase.phase >>= 1;
     if (memento.phasing == 0)
@@ -2668,7 +2680,7 @@ static void Memento_init(void)
     Memento_breakpoint();
 }
 
-static void Memento_infoLocked(void *addr)
+static void Memento_infoLocked(const volatile void *addr)
 {
 #ifdef MEMENTO_DETAILS
     Memento_BlkHeader *blk;
@@ -2794,10 +2806,14 @@ static int squeeze(void)
             if (tm.tv_nsec > 999999999)
                 tm.tv_nsec = 999999999;
             if (timeout <= 0) {
+#ifdef MEMENTO_LACKS_SYSTEM
+                fprintf(stderr, "Child is taking a long time to die, but I can't do anything about it.\n");
+#else
                 char text[32];
                 fprintf(stderr, "Child is taking a long time to die. Killing it.\n");
                 sprintf(text, "kill %d", pid);
                 system(text);
+#endif
                 break;
             }
         }
@@ -3270,7 +3286,7 @@ static void do_reference(Memento_BlkHeader *blk, int event)
 }
 #endif
 
-static int checkPointerOrNullLocked(void *blk)
+static int checkPointerOrNullLocked(const volatile void *blk)
 {
     if (blk == NULL)
         return 0;
@@ -3294,7 +3310,7 @@ static int checkPointerOrNullLocked(void *blk)
     return 1;
 }
 
-int Memento_checkPointerOrNull(void *blk)
+int Memento_checkPointerOrNull(const volatile void *blk)
 {
     int ret;
     MEMENTO_LOCK();
@@ -3303,7 +3319,7 @@ int Memento_checkPointerOrNull(void *blk)
     return ret;
 }
 
-static int checkBytePointerOrNullLocked(void *blk)
+static int checkBytePointerOrNullLocked(const volatile void *blk)
 {
     unsigned char i;
     if (blk == NULL)
@@ -3332,7 +3348,7 @@ static int checkBytePointerOrNullLocked(void *blk)
     return 1;
 }
 
-int Memento_checkBytePointerOrNull(void *blk)
+int Memento_checkBytePointerOrNull(const volatile void *blk)
 {
     int ret;
     MEMENTO_LOCK();
@@ -3341,7 +3357,7 @@ int Memento_checkBytePointerOrNull(void *blk)
     return ret;
 }
 
-static int checkShortPointerOrNullLocked(void *blk)
+static int checkShortPointerOrNullLocked(const volatile void *blk)
 {
     unsigned short i;
     if (blk == NULL)
@@ -3370,7 +3386,7 @@ static int checkShortPointerOrNullLocked(void *blk)
     return 1;
 }
 
-int Memento_checkShortPointerOrNull(void *blk)
+int Memento_checkShortPointerOrNull(const volatile void *blk)
 {
     int ret;
     MEMENTO_LOCK();
@@ -3379,7 +3395,7 @@ int Memento_checkShortPointerOrNull(void *blk)
     return ret;
 }
 
-static int checkIntPointerOrNullLocked(void *blk)
+static int checkIntPointerOrNullLocked(const volatile void *blk)
 {
     unsigned int i;
     if (blk == NULL)
@@ -3408,7 +3424,7 @@ static int checkIntPointerOrNullLocked(void *blk)
     return 1;
 }
 
-int Memento_checkIntPointerOrNull(void *blk)
+int Memento_checkIntPointerOrNull(const volatile void *blk)
 {
     int ret;
     MEMENTO_LOCK();

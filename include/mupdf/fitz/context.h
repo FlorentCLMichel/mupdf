@@ -731,13 +731,15 @@ void fz_free(fz_context *ctx, void *p);
 	Flexible array member allocation helpers.
 */
 #define fz_malloc_flexible(ctx, T, M, count) \
-	((T*)Memento_label(fz_calloc(ctx, 1, offsetof(T, M) + sizeof(*((T*)0)->M) * (count)), #T))
+	((T*)Memento_label(fz_malloc_flexible_imp(ctx, offsetof(T, M), sizeof(*((T*)0)->M), (count)), #T))
 #define fz_realloc_flexible(ctx, p, T, M, count) \
-	((T*)Memento_label(fz_realloc(ctx, p, offsetof(T, M) + sizeof(*((T*)0)->M) * (count)), #T))
-#define fz_pool_alloc_flexible(ctx, pool, T, M, count) \
-	((T*)fz_pool_alloc(ctx, pool, offsetof(T, M) + sizeof(*((T*)0)->M) * (count)))
-#define fz_sizeof_flexible(T, M, count) \
-	(offsetof(T, M) + sizeof(*((T*)0)->M) * (count))
+	((T*)Memento_label(fz_realloc_flexible_imp(ctx, p, offsetof(T, M), sizeof(*((T*)0)->M), (count)), #T))
+#define fz_sizeof_flexible(ctx, T, M, count) \
+	fz_sizeof_flexible_imp(ctx, offsetof(T, M), sizeof(*((T*)0)->M), (count))
+
+void *fz_malloc_flexible_imp(fz_context *ctx, size_t offset, size_t size, size_t count);
+void *fz_realloc_flexible_imp(fz_context *ctx, void *p, size_t offset, size_t size, size_t count);
+size_t fz_sizeof_flexible_imp(fz_context *ctx, size_t offset, size_t size, size_t count);
 
 /**
 	fz_malloc equivalent that returns NULL rather than throwing
@@ -783,7 +785,7 @@ void fz_memrnd(fz_context *ctx, uint8_t *block, int len);
 */
 typedef struct fz_string
 {
-	int refs;
+	FZ_ATOMIC(int refs);
 	char str[FZ_FLEXIBLE_ARRAY];
 } fz_string;
 
@@ -959,147 +961,214 @@ fz_unlock(fz_context *ctx, int lock)
 #define fz_drop_imp16(C,P,R) fz_drop_imp16_aux((C), (P), (P) ? (R) : NULL)
 
 static inline void *
-fz_keep_imp_aux(fz_context *ctx, void *p, int *refs)
+fz_keep_imp_aux(fz_context *ctx FZ_UNUSED, void *p, FZ_ATOMIC(int *refs))
 {
-	if (p)
+	if (!p)
+		return p;
+
+	(void)Memento_checkIntPointerOrNull(refs);
+#ifdef FZ_HAS_ATOMICS
+	if (FZ_ATOMIC_READ(refs) > 0)
 	{
-		(void)Memento_checkIntPointerOrNull(refs);
-		fz_lock(ctx, FZ_LOCK_ALLOC);
-		if (*refs > 0)
-		{
-			(void)Memento_takeRef(p);
-			++*refs;
-		}
-		fz_unlock(ctx, FZ_LOCK_ALLOC);
+		(void)Memento_takeRef(p);
+		FZ_ATOMIC_INCREMENT(refs);
 	}
+#else
+	fz_lock(ctx, FZ_LOCK_ALLOC);
+	if (*refs > 0)
+	{
+		(void)Memento_takeRef(p);
+		++*refs;
+	}
+	fz_unlock(ctx, FZ_LOCK_ALLOC);
+#endif
+
 	return p;
 }
 
 static inline void *
-fz_keep_imp_locked_aux(fz_context *ctx FZ_UNUSED, void *p, int *refs)
+fz_keep_imp_locked_aux(fz_context *ctx FZ_UNUSED, void *p, FZ_ATOMIC(int *refs))
 {
-	if (p)
+	if (!p)
+		return p;
+
+	(void)Memento_checkIntPointerOrNull(refs);
+	if (FZ_ATOMIC_READ(refs) > 0)
 	{
-		(void)Memento_checkIntPointerOrNull(refs);
-		if (*refs > 0)
-		{
-			(void)Memento_takeRef(p);
-			++*refs;
-		}
+		(void)Memento_takeRef(p);
+#ifdef FZ_HAS_ATOMICS
+		FZ_ATOMIC_INCREMENT(refs);
+#else
+		++*refs;
+#endif
 	}
+
 	return p;
 }
 
 static inline void *
-fz_keep_imp8_locked_aux(fz_context *ctx FZ_UNUSED, void *p, int8_t *refs)
+fz_keep_imp8_locked_aux(fz_context *ctx FZ_UNUSED, void *p, FZ_ATOMIC(int8_t *refs))
 {
-	if (p)
+	if (!p)
+		return p;
+
+	(void)Memento_checkBytePointerOrNull(refs);
+	if (FZ_ATOMIC_READ8(refs) > 0)
 	{
-		(void)Memento_checkIntPointerOrNull(refs);
-		if (*refs > 0)
-		{
-			(void)Memento_takeRef(p);
-			++*refs;
-		}
+		(void)Memento_takeRef(p);
+#ifdef FZ_HAS_ATOMICS
+		FZ_ATOMIC_INCREMENT8(refs);
+#else
+		++*refs;
+#endif
 	}
+
 	return p;
 }
 
 static inline void *
-fz_keep_imp8_aux(fz_context *ctx, void *p, int8_t *refs)
+fz_keep_imp8_aux(fz_context *ctx FZ_UNUSED, void *p, FZ_ATOMIC(int8_t *refs))
 {
-	if (p)
+	if (!p)
+		return p;
+
+	(void)Memento_checkBytePointerOrNull(refs);
+#ifdef FZ_HAS_ATOMICS
+	if (FZ_ATOMIC_READ8(refs) > 0)
 	{
-		(void)Memento_checkBytePointerOrNull(refs);
-		fz_lock(ctx, FZ_LOCK_ALLOC);
-		if (*refs > 0)
-		{
-			(void)Memento_takeRef(p);
-			++*refs;
-		}
-		fz_unlock(ctx, FZ_LOCK_ALLOC);
+		(void)Memento_takeRef(p);
+		FZ_ATOMIC_INCREMENT8(refs);
 	}
+#else
+	fz_lock(ctx, FZ_LOCK_ALLOC);
+	if (*refs > 0)
+	{
+		(void)Memento_takeRef(p);
+		++*refs;
+	}
+	fz_unlock(ctx, FZ_LOCK_ALLOC);
+#endif
+
 	return p;
 }
 
 static inline void *
-fz_keep_imp16_aux(fz_context *ctx, void *p, int16_t *refs)
+fz_keep_imp16_aux(fz_context *ctx FZ_UNUSED, void *p, FZ_ATOMIC(int16_t *refs))
 {
-	if (p)
+	if (!p)
+		return p;
+
+	(void)Memento_checkShortPointerOrNull(refs);
+#ifdef FZ_HAS_ATOMICS
+	if (FZ_ATOMIC_READ16(refs) > 0)
 	{
-		(void)Memento_checkShortPointerOrNull(refs);
-		fz_lock(ctx, FZ_LOCK_ALLOC);
-		if (*refs > 0)
-		{
-			(void)Memento_takeRef(p);
-			++*refs;
-		}
-		fz_unlock(ctx, FZ_LOCK_ALLOC);
+		(void)Memento_takeRef(p);
+		FZ_ATOMIC_INCREMENT16(refs);
 	}
+#else
+	fz_lock(ctx, FZ_LOCK_ALLOC);
+	if (*refs > 0)
+	{
+		(void)Memento_takeRef(p);
+		++*refs;
+	}
+	fz_unlock(ctx, FZ_LOCK_ALLOC);
+#endif
+
 	return p;
 }
 
 static inline int
-fz_drop_imp_aux(fz_context *ctx, void *p, int *refs)
+fz_drop_imp_aux(fz_context *ctx FZ_UNUSED, void *p, FZ_ATOMIC(int *refs))
 {
-	if (p)
+	int drop;
+
+	if (p == NULL)
+		return 0;
+
+	(void)Memento_checkIntPointerOrNull(refs);
+#ifdef FZ_HAS_ATOMICS
+	if (FZ_ATOMIC_READ(refs) > 0)
 	{
-		int drop;
-		(void)Memento_checkIntPointerOrNull(refs);
-		fz_lock(ctx, FZ_LOCK_ALLOC);
-		if (*refs > 0)
-		{
-			(void)Memento_dropIntRef(p);
-			drop = --*refs == 0;
-		}
-		else
-			drop = 0;
-		fz_unlock(ctx, FZ_LOCK_ALLOC);
-		return drop;
+		(void)Memento_dropIntRef(p);
+		drop = FZ_ATOMIC_DECREMENT(refs) == 0;
 	}
-	return 0;
+	else
+		drop = 0;
+#else
+	fz_lock(ctx, FZ_LOCK_ALLOC);
+	if (*refs > 0)
+	{
+		(void)Memento_dropIntRef(p);
+		drop = --*refs == 0;
+	}
+	else
+		drop = 0;
+	fz_unlock(ctx, FZ_LOCK_ALLOC);
+#endif
+	return drop;
 }
 
 static inline int
-fz_drop_imp8_aux(fz_context *ctx, void *p, int8_t *refs)
+fz_drop_imp8_aux(fz_context *ctx FZ_UNUSED, void *p, FZ_ATOMIC(int8_t *refs))
 {
-	if (p)
+	int drop;
+
+	if (!p)
+		return 0;
+
+	(void)Memento_checkBytePointerOrNull(refs);
+#ifdef FZ_HAS_ATOMICS
+	if (FZ_ATOMIC_READ8(refs) > 0)
 	{
-		int drop;
-		(void)Memento_checkBytePointerOrNull(refs);
-		fz_lock(ctx, FZ_LOCK_ALLOC);
-		if (*refs > 0)
-		{
-			(void)Memento_dropByteRef(p);
-			drop = --*refs == 0;
-		}
-		else
-			drop = 0;
-		fz_unlock(ctx, FZ_LOCK_ALLOC);
-		return drop;
+		(void)Memento_dropByteRef(p);
+		drop = FZ_ATOMIC_DECREMENT8(refs) == 0;
 	}
-	return 0;
+	else
+		drop = 0;
+#else
+	fz_lock(ctx, FZ_LOCK_ALLOC);
+	if (*refs > 0)
+	{
+		(void)Memento_dropByteRef(p);
+		drop = --*refs == 0;
+	}
+	else
+		drop = 0;
+	fz_unlock(ctx, FZ_LOCK_ALLOC);
+#endif
+	return drop;
 }
 
 static inline int
-fz_drop_imp16_aux(fz_context *ctx, void *p, int16_t *refs)
+fz_drop_imp16_aux(fz_context *ctx FZ_UNUSED, void *p, FZ_ATOMIC(int16_t *refs))
 {
-	if (p)
+	int drop;
+
+	if (!p)
+		return 0;
+
+	(void)Memento_checkShortPointerOrNull(refs);
+#ifdef FZ_HAS_ATOMICS
+	if (FZ_ATOMIC_READ16(refs) > 0)
 	{
-		int drop;
-		(void)Memento_checkShortPointerOrNull(refs);
-		fz_lock(ctx, FZ_LOCK_ALLOC);
-		if (*refs > 0)
-		{
-			(void)Memento_dropShortRef(p);
-			drop = --*refs == 0;
-		}
-		else
-			drop = 0;
-		fz_unlock(ctx, FZ_LOCK_ALLOC);
-		return drop;
+		(void)Memento_dropShortRef(p);
+		drop = FZ_ATOMIC_DECREMENT16(refs) == 0;
 	}
-	return 0;
+	else
+		drop = 0;
+#else
+	fz_lock(ctx, FZ_LOCK_ALLOC);
+	if (*refs > 0)
+	{
+		(void)Memento_dropShortRef(p);
+		drop = --*refs == 0;
+	}
+	else
+		drop = 0;
+	fz_unlock(ctx, FZ_LOCK_ALLOC);
+#endif
+	return drop;
 }
 
 #endif

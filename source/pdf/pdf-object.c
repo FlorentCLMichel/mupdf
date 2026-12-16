@@ -64,7 +64,7 @@ enum
 
 struct pdf_obj
 {
-	short refs;
+	FZ_ATOMIC(short refs);
 	unsigned char kind;
 	unsigned char flags;
 };
@@ -2262,10 +2262,20 @@ pdf_copy_dict(fz_context *ctx, pdf_obj *obj)
 int
 pdf_dict_len(fz_context *ctx, pdf_obj *obj)
 {
+	int n;
+
 	RESOLVE(obj);
 	if (!OBJ_IS_DICT(obj))
 		return 0;
-	return DICT(obj)->len;
+
+	n = DICT(obj)->len;
+	/* If we're asking for the length of a dict, there is
+	 * a good chance we're about to enumerate it. And we
+	 * don't want it to suddenly be sorted during the
+	 * enumeration. So presort it now if appropriate. */
+	if (n > 100 && !(obj->flags & PDF_FLAGS_SORTED))
+		pdf_sort_dict(ctx, obj);
+	return n;
 }
 
 pdf_obj *
@@ -2778,6 +2788,30 @@ pdf_dict_putl_drop(fz_context *ctx, pdf_obj *obj, pdf_obj *val, ...)
 		fz_rethrow(ctx);
 }
 
+const char *
+pdf_dict_put_unique(fz_context *ctx, pdf_obj *dict, const char *prefix, pdf_obj *val)
+{
+	pdf_obj *key;
+	char buf[100];
+	int i = pdf_dict_len(ctx, dict) + 1;
+	for (;;)
+	{
+		fz_snprintf(buf, sizeof buf, "%s%d", prefix, i);
+		if (!pdf_dict_gets(ctx, dict, buf))
+		{
+			key = pdf_new_name(ctx, buf);
+			fz_try(ctx)
+				pdf_dict_put(ctx, dict, key, val);
+			fz_always(ctx)
+				pdf_drop_obj(ctx, key);
+			fz_catch(ctx)
+				fz_rethrow(ctx);
+			return pdf_to_name(ctx, key); // use borrowed pointer
+		}
+		i = i + 1;
+	}
+}
+
 void
 pdf_dict_dels(fz_context *ctx, pdf_obj *obj, const char *key)
 {
@@ -2915,6 +2949,16 @@ pdf_unmark_obj(fz_context *ctx, pdf_obj *obj)
 }
 
 #define MAX_CYCLE_STACK_DEPTH 256
+
+int
+pdf_array_cycle_sibling(fz_context *ctx, pdf_obj *arr, pdf_obj *item, int last)
+{
+	int i;
+	for (i = 0; i < last; ++i)
+		if (!pdf_objcmp(ctx, pdf_array_get(ctx, arr, i), item))
+			return 1;
+	return 0;
+}
 
 int
 pdf_cycle(fz_context *ctx, pdf_cycle_list *here, pdf_cycle_list *up, pdf_obj *obj)
@@ -3172,9 +3216,13 @@ pdf_drop_singleton_obj(fz_context *ctx, pdf_obj *obj)
 	/* See if it's a singleton object. We can only drop if
 	 * it's a singleton object. If not, just exit leaving
 	 * everything unchanged. */
+#ifdef FZ_HAS_ATOMICS
+	drop = FZ_ATOMIC_READ16(&obj->refs) == 1;
+#else
 	fz_lock(ctx, FZ_LOCK_ALLOC);
 	drop = (obj->refs == 1);
 	fz_unlock(ctx, FZ_LOCK_ALLOC);
+#endif
 	if (!drop)
 		return obj;
 
@@ -3198,9 +3246,13 @@ int pdf_obj_is_singleton(fz_context *ctx, pdf_obj *obj)
 {
 	int singleton;
 
+#ifdef FZ_HAS_ATOMICS
+	singleton = FZ_ATOMIC_READ16(&obj->refs) == 1;
+#else
 	fz_lock(ctx, FZ_LOCK_ALLOC);
 	singleton = (obj->refs == 1);
 	fz_unlock(ctx, FZ_LOCK_ALLOC);
+#endif
 
 	return singleton;
 }
@@ -3330,7 +3382,7 @@ static inline int isdelim(int ch)
 
 static inline void fmt_putc(fz_context *ctx, struct fmt *fmt, int c)
 {
-	if (fmt->sep && !isdelim(fmt->last) && !iswhite(fmt->last) && !isdelim(c) && !iswhite(c)) {
+	if (fmt->sep && ((!isdelim(fmt->last) && !iswhite(fmt->last) && !isdelim(c) && !iswhite(c)) || fmt->last == '/')) {
 		fmt->sep = 0;
 		fmt_putc(ctx, fmt, ' ');
 	}
