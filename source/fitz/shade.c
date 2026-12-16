@@ -962,7 +962,22 @@ fz_process_shade_type7(fz_context *ctx, fz_shade *shade, fz_matrix ctm, fz_mesh_
 			for (i = 0; i < 4; i++)
 				memcpy(patch.color[i], c[i], ncomp * sizeof(float));
 
-			draw_patch(ctx, painter, &patch, SUBDIV, SUBDIV);
+			/* Estimate max screen-space edge/control-hull length in pixels */
+			float max_len = 0;
+			for (i = 0; i < 12; i++)
+			{
+				int next = (i + 1) % 12;
+				float dx = fabsf(v[next].x - v[i].x);
+				float dy = fabsf(v[next].y - v[i].y);
+				if (dx + dy > max_len)
+					max_len = dx + dy;
+			}
+			/* Aim for roughly 1 triangle per ~4 pixels, clamped between 3 and 7 */
+			int subdiv = SUBDIV;
+			while ((1 << subdiv) * 4 < max_len && subdiv < 7)
+				subdiv++;
+
+			draw_patch(ctx, painter, &patch, subdiv, subdiv);
 
 			prevp = v;
 			prevc = c;
